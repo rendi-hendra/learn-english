@@ -1,67 +1,215 @@
+"""
+Ingest script: Memuat materi grammar (.md) ke ChromaDB.
+
+Jalankan:
+    python app/service/ingest.py
+
+Materi grammar disimpan di: data/grammar/*.md
+
+Menggunakan chromadb + langchain_ollama langsung (tanpa langchain_community)
+untuk menghindari dependency berat (spacy, torch).
+"""
+
 import os
-from tqdm import tqdm
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.embeddings import OllamaEmbeddings
-from langchain_community.vectorstores import Chroma
+import sys
+import glob
+import shutil
+import chromadb
+from langchain_ollama import OllamaEmbeddings
 
-PDF_FOLDER = "./data"
-DB_PATH = "./chroma_db"
+# Fix encoding untuk Windows console
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-print("🚀 Starting PDF indexing...")
 
-# =========================
-# 1. LOAD PDF
-# =========================
-files = [f for f in os.listdir(PDF_FOLDER) if f.endswith(".pdf")]
-all_docs = []
+# ==================================================
+# CONFIG
+# ==================================================
 
-for file in tqdm(files, desc="📄 Loading PDFs"):
-    path = os.path.join(PDF_FOLDER, file)
-    loader = PyPDFLoader(path)
-    docs = loader.load()
+GRAMMAR_FOLDER = os.path.join("data", "grammar")
+DB_PATH = os.path.join("chroma_db")
+EMBEDDING_MODEL = "nomic-embed-text"
+COLLECTION_NAME = "grammar"
 
-    # tambah metadata
-    for d in docs:
-        d.metadata["source"] = file
+CHUNK_SIZE = 500
+CHUNK_OVERLAP = 100
 
-    all_docs.extend(docs)
 
-print(f"✅ Loaded {len(all_docs)} pages")
+# ==================================================
+# TEXT SPLITTER (manual, tanpa langchain_text_splitters)
+# ==================================================
 
-# =========================
-# 2. CHUNKING
-# =========================
-splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1000,
-    chunk_overlap=200
-)
+def split_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list:
+    """Memecah teks berdasarkan separator, lalu bagi per chunk_size."""
 
-chunks = []
+    # Split berdasarkan section header dulu
+    sections = []
+    current = ""
 
-for doc in tqdm(all_docs, desc="✂️ Chunking"):
-    chunks.extend(splitter.split_documents([doc]))
+    for line in text.split("\n"):
+        # Deteksi header markdown sebagai pemisah section
+        if line.startswith("## ") and current.strip():
+            sections.append(current.strip())
+            current = line + "\n"
+        elif line.strip() == "---" and current.strip():
+            sections.append(current.strip())
+            current = ""
+        else:
+            current += line + "\n"
 
-print(f"✅ Total chunks: {len(chunks)}")
+    if current.strip():
+        sections.append(current.strip())
 
-# =========================
-# 3. EMBEDDING
-# =========================
-embedding = OllamaEmbeddings(model="nomic-embed-text")
+    # Pecah section yang terlalu besar
+    chunks = []
+    for section in sections:
+        if len(section) <= chunk_size:
+            chunks.append(section)
+        else:
+            # Sliding window
+            words = section.split()
+            current_chunk = []
+            current_len = 0
 
-# =========================
-# 4. VECTOR DB (PERSIST)
-# =========================
-print("🧠 Building vector database...")
+            for word in words:
+                current_chunk.append(word)
+                current_len += len(word) + 1
 
-vector_db = Chroma.from_documents(
-    documents=chunks,
-    embedding=embedding,
-    persist_directory=DB_PATH
-)
+                if current_len >= chunk_size:
+                    chunks.append(" ".join(current_chunk))
+                    # Overlap: simpan sebagian kata terakhir
+                    overlap_words = max(1, len(current_chunk) * overlap // chunk_size)
+                    current_chunk = current_chunk[-overlap_words:]
+                    current_len = sum(len(w) + 1 for w in current_chunk)
 
-print("💾 Saving database...")
+            if current_chunk:
+                chunks.append(" ".join(current_chunk))
 
-vector_db.persist()
+    return chunks
 
-print("🎉 INDEXING COMPLETE!")
+
+# ==================================================
+# LOAD & PROCESS GRAMMAR FILES
+# ==================================================
+
+def load_grammar_files() -> list:
+    """Memuat dan memecah semua file .md dari folder grammar."""
+
+    md_files = glob.glob(
+        os.path.join(GRAMMAR_FOLDER, "**", "*.md"),
+        recursive=True,
+    )
+
+    all_chunks = []
+
+    for filepath in md_files:
+        filename = os.path.basename(filepath)
+        print(f"  [+] {filename}")
+
+        with open(filepath, "r", encoding="utf-8") as f:
+            text = f.read()
+
+        chunks = split_text(text)
+
+        for i, chunk in enumerate(chunks):
+            all_chunks.append({
+                "id": f"{filename}_{i}",
+                "text": chunk,
+                "source": filename,
+            })
+
+    return all_chunks
+
+
+# ==================================================
+# BUILD VECTOR DB
+# ==================================================
+
+def build_vector_db(chunks: list):
+    """Membuat ChromaDB dari chunks."""
+
+    # Hapus DB lama
+    if os.path.exists(DB_PATH):
+        shutil.rmtree(DB_PATH)
+        print("[*] Removed old database.")
+
+    # Buat embedding function
+    embeddings = OllamaEmbeddings(model=EMBEDDING_MODEL)
+
+    # Buat ChromaDB
+    client = chromadb.PersistentClient(path=DB_PATH)
+    collection = client.create_collection(
+        name=COLLECTION_NAME,
+        metadata={"hnsw:space": "cosine"},
+    )
+
+    # Batch embed & insert
+    batch_size = 20
+    total = len(chunks)
+
+    for i in range(0, total, batch_size):
+        batch = chunks[i : i + batch_size]
+        texts = [c["text"] for c in batch]
+        ids = [c["id"] for c in batch]
+        metadatas = [{"source": c["source"]} for c in batch]
+
+        # Embed
+        vectors = embeddings.embed_documents(texts)
+
+        collection.add(
+            ids=ids,
+            documents=texts,
+            embeddings=vectors,
+            metadatas=metadatas,
+        )
+
+        print(f"  [OK] {min(i + batch_size, total)}/{total} chunks indexed")
+
+    return collection
+
+
+# ==================================================
+# MAIN
+# ==================================================
+
+def main():
+    print("[START] Starting grammar indexing...\n")
+
+    # Load
+    print("[LOAD] Loading grammar files:")
+    chunks = load_grammar_files()
+
+    if not chunks:
+        print("\n[WARN] Tidak ada file ditemukan di data/grammar/")
+        print("       Pastikan ada file .md di folder tersebut.")
+        return
+
+    print(f"\n[OK] Total: {len(chunks)} chunks dari folder grammar\n")
+
+    # Build
+    print("[BUILD] Building vector database...")
+    collection = build_vector_db(chunks)
+
+    print(f"\n[DONE] INDEXING COMPLETE!")
+    print(f"  Database   : {DB_PATH}")
+    print(f"  Collection : {COLLECTION_NAME}")
+    print(f"  Chunks     : {len(chunks)}")
+
+    # Quick test
+    print("\n[TEST] Query: 'present continuous tense'")
+    embeddings = OllamaEmbeddings(model=EMBEDDING_MODEL)
+    query_vec = embeddings.embed_query("present continuous tense")
+
+    results = collection.query(
+        query_embeddings=[query_vec],
+        n_results=2,
+    )
+
+    if results["documents"]:
+        for i, doc in enumerate(results["documents"][0]):
+            source = results["metadatas"][0][i].get("source", "?")
+            print(f"\n--- Result {i+1} (source: {source}) ---")
+            print(doc[:200] + "...")
+
+
+if __name__ == "__main__":
+    main()

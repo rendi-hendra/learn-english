@@ -1,312 +1,296 @@
-from typing import TypedDict
+"""
+English Tutor — RAG-powered language learning assistant.
+
+Menggunakan ChromaDB untuk mengambil materi grammar yang relevan
+sebelum meminta LLM membuat analisis. Ini mengurangi beban thinking
+LLM secara signifikan karena referensi grammar sudah disediakan.
+"""
+
+import sys
+# pyrefly: ignore [missing-import]
 from langdetect import detect
-from langgraph.graph import StateGraph, START, END
-from langchain_ollama import ChatOllama
+from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_core.messages import SystemMessage, HumanMessage
+import chromadb
+
+# Fix encoding untuk Windows console
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 # ==================================================
 # CONFIG
 # ==================================================
 
-MODEL = "qwen2.5"
+MODEL = "qwen2.5:7b"
+EMBEDDING_MODEL = "nomic-embed-text"
+DB_PATH = "./chroma_db"
+COLLECTION_NAME = "grammar"
+TOP_K = 4  # Jumlah chunk referensi yang diambil
 
 llm = ChatOllama(
     model=MODEL,
     temperature=0.1,
+    think=False,
 )
 
 
 # ==================================================
-# STATE
+# RAG: VECTOR STORE
 # ==================================================
 
-class State(TypedDict):
-    query: str
-    language: str
-    translation: str
-    vocabulary: str
-    grammar: str
-    structure: str
-    result: str
+def load_vector_store():
+    """Memuat ChromaDB yang sudah di-ingest."""
+    client = chromadb.PersistentClient(path=DB_PATH)
+    collection = client.get_collection(name=COLLECTION_NAME)
+    embeddings = OllamaEmbeddings(model=EMBEDDING_MODEL)
+    return collection, embeddings
+
+
+def retrieve_context(collection, embeddings, query: str) -> str:
+    """Ambil materi grammar yang relevan dari ChromaDB."""
+    query_vec = embeddings.embed_query(query)
+
+    results = collection.query(
+        query_embeddings=[query_vec],
+        n_results=TOP_K,
+    )
+
+    if not results["documents"] or not results["documents"][0]:
+        return ""
+
+    context_parts = []
+    for i, doc in enumerate(results["documents"][0]):
+        source = results["metadatas"][0][i].get("source", "unknown")
+        context_parts.append(f"[Sumber: {source}]\n{doc}")
+
+    return "\n\n---\n\n".join(context_parts)
 
 
 # ==================================================
 # LANGUAGE DETECTOR
 # ==================================================
 
-def language_detector(state: State):
+def detect_language(text: str) -> str:
+    """
+    Deteksi bahasa dengan multi-signal:
+    1. langdetect sebagai primary
+    2. Heuristik kata Indonesia umum sebagai fallback
+    """
+    # Kata-kata Indonesia yang sangat jarang muncul di kalimat English
+    indo_markers = {
+        "saya", "aku", "kamu", "dia", "kami", "mereka", "ini", "itu",
+        "yang", "dan", "atau", "di", "ke", "dari", "untuk", "dengan",
+        "pada", "adalah", "ada", "tidak", "bukan", "sudah", "sedang",
+        "akan", "bisa", "harus", "mau", "ingin", "sangat", "sekali",
+        "berapa", "apa", "siapa", "dimana", "kapan", "kenapa", "mengapa",
+        "bagaimana", "kalau", "jika", "karena", "tetapi", "tapi",
+        "juga", "lagi", "masih", "belum", "pernah", "selalu", "sering",
+        "harga", "beli", "jual", "makan", "minum", "pergi", "datang",
+        "rumah", "sekolah", "kerja", "belajar", "tinggal", "butuh",
+    }
 
+    words = set(text.lower().split())
+    indo_count = len(words & indo_markers)
+
+    # Jika ada 2+ kata Indonesia, pasti Indonesian
+    if indo_count >= 2:
+        return "Indonesian"
+
+    # Fallback ke langdetect
     try:
-        lang = detect(state["query"])
-
-        if lang == "id":
-            detected = "Indonesian"
-        else:
-            detected = "English"
-
+        lang = detect(text)
+        return "Indonesian" if lang == "id" else "English"
     except Exception:
-        detected = "Indonesian"
-
-    return {
-        "language": detected
-    }
+        return "Indonesian"
 
 
 # ==================================================
-# TRANSLATOR
+# PROMPT BUILDER (RAG-ENHANCED)
 # ==================================================
 
-def translator(state: State):
+def build_prompt(language: str, context: str) -> str:
 
-    source_lang = state["language"]
+    target_lang = "Bahasa Inggris" if language == "Indonesian" else "Bahasa Indonesia"
 
-    target_lang = (
-        "English"
-        if source_lang == "Indonesian"
-        else "Bahasa Indonesia"
-    )
+    # Tentukan mana kalimat Inggris yang harus dianalisis
+    if language == "Indonesian":
+        english_source = "kalimat HASIL TERJEMAHAN (Bahasa Inggris)"
+    else:
+        english_source = "kalimat INPUT asli (yang sudah dalam Bahasa Inggris)"
 
-    messages = [
-        SystemMessage(
-            content=f"""
-You are a professional translator.
+    context_section = ""
+    if context:
+        context_section = f"""
+REFERENSI GRAMMAR:
 
-Rules:
-- Translate from {source_lang} to {target_lang}
-- Return ONLY the translation
-- No explanation
-- No markdown
+{context}
+
+---
 """
-        ),
-        HumanMessage(content=state["query"])
-    ]
 
-    response = llm.invoke(messages)
+    return f"""Kamu adalah guru bahasa Inggris untuk pelajar Indonesia.
+{context_section}
+INSTRUKSI KRITIS:
+- Langsung mulai dari "## Translation". DILARANG menulis kalimat pembuka, sapaan, atau komentar apapun sebelum "## Translation".
+- Terjemahkan ke {target_lang}.
+- Jika input ambigu (contoh: "berapa" bisa berarti "how much" atau "how many"), berikan terjemahan utama lalu tambahkan alternatif.
+- Semua analisis (Vocabulary, Grammar, Structure) SELALU dilakukan pada versi BAHASA INGGRIS dari kalimat, yaitu {english_source}.
+- Vocabulary: pecah kalimat Inggris per kata. Satu baris = satu kata Inggris.
+- Grammar & Structure: analisis pola, tense, dan komponen dari kalimat Inggris.
 
-    return {
-        "translation": response.content.strip()
-    }
+BAHASA OUTPUT:
+- "## Translation": {target_lang}.
+- SEMUA bagian lain: WAJIB Bahasa Indonesia. TIDAK BOLEH ada penjelasan dalam Bahasa Inggris.
 
+LARANGAN:
+- DILARANG menulis teks apapun sebelum "## Translation".
+- DILARANG menjawab isi pertanyaan (contoh salah: "Silakan cek harga di toko").
+- DILARANG memberi informasi faktual (contoh salah: "Jepang terkenal dengan budayanya").
 
-# ==================================================
-# VOCABULARY AGENT
-# ==================================================
+CONTOH OUTPUT LENGKAP (untuk input "Saya belajar bahasa Inggris setiap hari"):
 
-def vocabulary_agent(state: State):
-
-    messages = [
-        SystemMessage(
-            content="""
-Kamu adalah guru kosakata bahasa Inggris.
-
-Tugas:
-- Ambil semua kosakata yang ada di dalam kalimat.
-- Pecah kosakata menjadi kata per kata.
-- Berikan arti Bahasa Indonesia.
-- Gunakan bullet list.
-
-Contoh:
-
-- train = kereta
-- ticket = tiket
-- i = saya
-- am = adalah
-- studying = belajar
-- english = bahasa inggris
-"""
-        ),
-        HumanMessage(
-            content=f"""
-Kalimat:
-
-{state["translation"]}
-"""
-        )
-    ]
-
-    response = llm.invoke(messages)
-
-    return {
-        "vocabulary": response.content
-    }
-
-
-# ==================================================
-# GRAMMAR AGENT
-# ==================================================
-
-def grammar_agent(state: State):
-
-    messages = [
-        SystemMessage(
-            content="""
-Kamu adalah guru grammar bahasa Inggris.
-
-Tugas:
-Kamu adalah parser grammar.
-
-Tugasmu BUKAN menjawab pertanyaan.
-
-Tugasmu HANYA menganalisis struktur grammar.
-
-Jika kalimat berisi pertanyaan:
-- Jangan menjawab pertanyaannya.
-- Jangan memberikan informasi dunia nyata.
-- Jangan memberikan opini.
-- Hanya analisis grammar.
-- Gunakan Bahasa Indonesia.
-
-Kalimat:
-I am studying English.
-
-Pola:
-Subject + Be + Verb-ing + Object
-
-Komponen:
-I -> Subject
-am -> Be
-studying -> Verb-ing
-English -> Object
-
-Penjabaran Pola:
-Subject: Subjek adalah pelaku, orang, hewan, benda, atau sesuatu yang melakukan tindakan atau menjadi topik utama dalam kalimat.
-Be: Bentuk kata kerja "to be" (am, is, are, was, were, be, been, being).
-Verb-ing: Bentuk kata kerja yang ditambahkan akhiran -ing. Biasanya digunakan dalam Continuous Tense untuk menunjukkan tindakan yang sedang berlangsung.
-Object: Sasaran yang menerima tindakan dari kata kerja.
-
-Penjelasan:
-Menggunakan Present Continuous Tense.
-
-"""
-        ),
-        HumanMessage(
-            content=state["translation"]
-        )
-    ]
-
-    response = llm.invoke(messages)
-
-    return {
-        "grammar": response.content
-    }
-
-
-# ==================================================
-# STRUCTURE AGENT
-# ==================================================
-
-def structure_agent(state: State):
-
-    messages = [
-        SystemMessage(
-            content="""
-Kamu adalah guru struktur kalimat.
-
-Tugas:
-- Pecah pola kalimat.
-- Jelaskan bagian-bagiannya.
-- Gunakan Bahasa Indonesia.
-"""
-        ),
-        HumanMessage(
-            content=state["translation"]
-        )
-    ]
-
-    response = llm.invoke(messages)
-
-    return {
-        "structure": response.content
-    }
-
-# ==================================================
-# FORMATTER
-# ==================================================
-
-def formatter(state: State):
-
-    result = f"""
 ## Translation
 
-{state["translation"]}
+I study English every day.
 
 ---
 
 ## Vocabulary
 
-{state["vocabulary"]}
+| Kata | Kelas Kata | Arti |
+|------|------------|------|
+| I | pronoun | saya |
+| study | verb | belajar |
+| English | noun | bahasa Inggris |
+| every | adjective | setiap |
+| day | noun | hari |
 
 ---
 
 ## Grammar
 
-{state["grammar"]}
+### Tense
+Simple Present Tense — digunakan untuk kebiasaan atau rutinitas yang dilakukan secara berulang.
+
+### Pattern
+Subject + Verb1 + Object + Adverb of Frequency
+
+### Components
+| Komponen | Kata | Fungsi |
+|----------|------|--------|
+| Subject | I | pelaku tindakan |
+| Verb | study | kata kerja utama, menyatakan aktivitas |
+| Object | English | objek yang dipelajari |
+| Adverb | every day | keterangan frekuensi, menunjukkan kebiasaan |
+
+### Explanation
+Kalimat ini menggunakan Simple Present Tense karena menyatakan kebiasaan sehari-hari. Polanya adalah Subject + Verb1 + Object. Kata "every day" menjadi penanda waktu yang menunjukkan bahwa aktivitas ini dilakukan secara rutin.
 
 ---
 
 ## Sentence Structure
 
-{state["structure"]}
-"""
+### Breakdown
+- "I" — subjek, pelaku tindakan
+- "study English" — predikat + objek, inti kegiatan
+- "every day" — keterangan waktu, menunjukkan frekuensi
 
-    return {
-        "result": result
-    }
+### Catatan
+Kata "every day" (dua kata, terpisah) adalah keterangan waktu yang berarti "setiap hari". Berbeda dengan "everyday" (satu kata, digabung) yang merupakan kata sifat yang berarti "sehari-hari".
 
+--- AKHIR CONTOH ---
 
-# ==================================================
-# GRAPH
-# ==================================================
-
-graph = StateGraph(State)
-
-graph.add_node("language_detector", language_detector)
-graph.add_node("translator", translator)
-graph.add_node("vocabulary_agent", vocabulary_agent)
-graph.add_node("grammar_agent", grammar_agent)
-graph.add_node("structure_agent", structure_agent)
-graph.add_node("formatter", formatter)
-
-graph.add_edge(START, "language_detector")
-graph.add_edge("language_detector", "translator")
-
-graph.add_edge("translator", "vocabulary_agent")
-graph.add_edge("vocabulary_agent", "grammar_agent")
-graph.add_edge("grammar_agent", "structure_agent")
-graph.add_edge("structure_agent", "formatter")
-
-graph.add_edge("formatter", END)
-
-app = graph.compile()
+Sekarang, analisis kalimat yang diberikan pengguna. Ingat:
+1. Langsung mulai dari "## Translation", tanpa kalimat pembuka.
+2. Vocabulary dan Grammar dari kalimat INGGRIS-nya ({english_source}).
+3. Semua penjelasan dalam Bahasa Indonesia."""
 
 
 # ==================================================
-# CHAT LOOP
+# ENGLISH TUTOR AGENT
 # ==================================================
 
-print("✅ English Tutor Ready")
-print("Ketik 'exit' untuk keluar.\n")
+def english_tutor(query: str, language: str, collection, embeddings) -> str:
 
-while True:
+    # 1. Retrieve materi grammar yang relevan
+    context = retrieve_context(collection, embeddings, query)
 
-    query = input("Anda: ")
+    # 2. Build prompt dengan konteks RAG
+    messages = [
+        SystemMessage(content=build_prompt(language, context)),
+        HumanMessage(content=query),
+    ]
 
-    if query.lower() == "exit":
-        break
+    # 3. Streaming output
+    print()
+    result_chunks = []
+    for chunk in llm.stream(messages):
+        text = chunk.content
+        print(text, end="", flush=True)
+        result_chunks.append(text)
+    print()
 
-    state = {
-        "query": query,
-        "language": "",
-        "translation": "",
-        "vocabulary": "",
-        "grammar": "",
-        "structure": "",
-        "result": ""
-    }
+    return "".join(result_chunks)
 
-    result = app.invoke(state)
 
-    print("\n" + "=" * 60)
-    print(result["result"])
-    print("=" * 60 + "\n")
+# ==================================================
+# MAIN LOOP
+# ==================================================
+
+def main():
+
+    print("=" * 60)
+    print("   ✅ English Tutor — RAG-Powered")
+    print(f"   Model: {MODEL}")
+    print(f"   Knowledge Base: {DB_PATH}")
+    print("   Ketik 'exit' untuk keluar.")
+    print("=" * 60)
+
+    # Load vector store
+    print("\n📚 Loading knowledge base...", end=" ", flush=True)
+
+    try:
+        collection, embeddings = load_vector_store()
+        count = collection.count()
+        print(f"OK! ({count} chunks loaded)\n")
+    except Exception as e:
+        print(f"\n⚠️  Gagal memuat ChromaDB: {e}")
+        print("   Jalankan dulu: python app/service/ingest.py")
+        return
+
+    while True:
+
+        try:
+            query = input("Anda: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n👋 Sampai jumpa!")
+            break
+
+        if not query:
+            print("⚠️  Input tidak boleh kosong.\n")
+            continue
+
+        if query.lower() == "exit":
+            print("👋 Sampai jumpa!")
+            break
+
+        language = detect_language(query)
+
+        print(f"\n🌐 Bahasa terdeteksi : {language}")
+        print("📖 Mencari referensi + memproses...", end="", flush=True)
+
+        print("\n" + "=" * 60)
+
+        english_tutor(
+            query=query,
+            language=language,
+            collection=collection,
+            embeddings=embeddings,
+        )
+
+        print("=" * 60)
+        print()
+
+
+if __name__ == "__main__":
+    main()
